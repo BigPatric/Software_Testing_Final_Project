@@ -1,23 +1,214 @@
-// Harness over parson's parse/serialize/dotget API.
+// Harness over (nearly) all of parson's public API.
 //  - afl-clang-fast: AFL++ persistent mode (__AFL_LOOP)
-//  - plain clang (coverage build): reads each file named in argv, one run per file
+//  - plain clang (coverage build): replays each file named in argv
+// Input layout: byte 0 = option flags, bytes 1.. = JSON text.
 #include "../parson/parson.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#define MAX_DEPTH 40
+
+static void touch_str(const char *s) { if (s) { volatile char c = s[0]; (void)c; } }
+
+static void walk(const JSON_Value *v, int depth);
+
+static void walk_object(const JSON_Object *o, int depth) {
+    size_t n = json_object_get_count(o);
+    json_object_get_wrapping_value(o);
+    for (size_t i = 0; i < n && i < 64; i++) {
+        const char *k = json_object_get_name(o, i);
+        if (!k) continue;
+        json_object_get_value_at(o, i);
+        json_object_has_value(o, k);
+        json_object_has_value_of_type(o, k, JSONString);
+        json_object_dothas_value(o, k);
+        json_object_dothas_value_of_type(o, k, JSONNumber);
+        touch_str(json_object_get_string(o, k));
+        json_object_get_string_len(o, k);
+        json_object_get_number(o, k);
+        json_object_get_boolean(o, k);
+        json_object_get_object(o, k);
+        json_object_get_array(o, k);
+        JSON_Value *c = json_object_get_value(o, k);
+        // dot-path getters using the key as-is (keys containing '.' hit the dotted code path)
+        json_object_dotget_value(o, k);
+        touch_str(json_object_dotget_string(o, k));
+        json_object_dotget_string_len(o, k);
+        json_object_dotget_number(o, k);
+        json_object_dotget_boolean(o, k);
+        json_object_dotget_object(o, k);
+        json_object_dotget_array(o, k);
+        if (c) walk(c, depth + 1);
+    }
+    // fixed dotted paths
+    json_object_dotget_string(o, "a.b");
+    json_object_dotget_number(o, "a.0.c");
+    json_object_dotget_value(o, "a.b.c.d.e");
+    json_object_dotget_value(o, ".");
+    json_object_dotget_value(o, "a..b");
+}
+
+static void walk_array(const JSON_Array *a, int depth) {
+    size_t n = json_array_get_count(a);
+    json_array_get_wrapping_value(a);
+    for (size_t i = 0; i < n + 1 && i < 64; i++) {  // include one out-of-range index
+        touch_str(json_array_get_string(a, i));
+        json_array_get_string_len(a, i);
+        json_array_get_number(a, i);
+        json_array_get_boolean(a, i);
+        json_array_get_object(a, i);
+        json_array_get_array(a, i);
+        JSON_Value *c = json_array_get_value(a, i);
+        if (c) walk(c, depth + 1);
+    }
+}
+
+static void walk(const JSON_Value *v, int depth) {
+    if (!v || depth > MAX_DEPTH) return;
+    json_value_get_parent(v);
+    json_type(v);
+    switch (json_value_get_type(v)) {
+    case JSONObject: walk_object(json_value_get_object(v), depth); json_object(v); break;
+    case JSONArray:  walk_array(json_value_get_array(v), depth);  json_array(v);  break;
+    case JSONString: touch_str(json_value_get_string(v)); json_value_get_string_len(v);
+                     touch_str(json_string(v)); json_string_len(v); break;
+    case JSONNumber: json_value_get_number(v); json_number(v); break;
+    case JSONBoolean: json_value_get_boolean(v); json_boolean(v); break;
+    default: break;
+    }
+}
+
+static void serialize_all(const JSON_Value *v) {
+    char *s = json_serialize_to_string(v);
+    json_free_serialized_string(s);
+    char *p = json_serialize_to_string_pretty(v);
+    json_free_serialized_string(p);
+
+    size_t sz = json_serialization_size(v);
+    if (sz > 0 && sz < (1u << 20)) {
+        char *buf = malloc(sz);
+        json_serialize_to_buffer(v, buf, sz);
+        json_serialize_to_buffer(v, buf, sz - 1);      // too small: must fail cleanly
+        free(buf);
+    }
+    size_t psz = json_serialization_size_pretty(v);
+    if (psz > 0 && psz < (1u << 20)) {
+        char *buf = malloc(psz);
+        json_serialize_to_buffer_pretty(v, buf, psz);
+        json_serialize_to_buffer_pretty(v, buf, psz / 2);
+        free(buf);
+    }
+}
+
+static void mutate(JSON_Value *v) {
+    JSON_Object *o = json_value_get_object(v);
+    JSON_Array *a = json_value_get_array(v);
+    if (o) {
+        json_object_set_string(o, "s", "str");
+        json_object_set_string_with_len(o, "sl", "a\0b", 3);
+        json_object_set_number(o, "n", 1.5);
+        json_object_set_boolean(o, "b", 1);
+        json_object_set_null(o, "z");
+        json_object_set_value(o, "v", json_value_init_array());
+        json_object_dotset_string(o, "x.y.s", "str");
+        json_object_dotset_string_with_len(o, "x.y.sl", "abc", 3);
+        json_object_dotset_number(o, "x.y.n", -2);
+        json_object_dotset_boolean(o, "x.y.b", 0);
+        json_object_dotset_null(o, "x.y.z");
+        json_object_dotset_value(o, "x.w", json_value_init_object());
+        // use existing keys: overwrite and remove them
+        size_t n = json_object_get_count(o);
+        if (n > 0) {
+            char *k = NULL;
+            const char *k0 = json_object_get_name(o, 0);
+            if (k0) { k = strdup(k0); }
+            if (k) {
+                json_object_set_number(o, k, 7);
+                json_object_dotset_string(o, k, "dot");
+                json_object_dotremove(o, k);
+                json_object_remove(o, k);
+                free(k);
+            }
+        }
+        json_object_remove(o, "nope");
+        json_object_dotremove(o, "x.nope");
+        json_object_clear(o);
+    } else if (a) {
+        json_array_append_string(a, "str");
+        json_array_append_string_with_len(a, "ab", 2);
+        json_array_append_number(a, 3);
+        json_array_append_boolean(a, 0);
+        json_array_append_null(a);
+        json_array_append_value(a, json_value_init_object());
+        size_t n = json_array_get_count(a);
+        if (n > 0) {
+            json_array_replace_string(a, 0, "r");
+            json_array_replace_string_with_len(a, 0, "rr", 2);
+            json_array_replace_number(a, 0, 9);
+            json_array_replace_boolean(a, 0, 1);
+            json_array_replace_null(a, 0);
+            json_array_replace_value(a, 0, json_value_init_string("v"));
+            json_array_remove(a, 0);
+        }
+        json_array_replace_null(a, 1000);
+        json_array_remove(a, 1000);
+        json_array_clear(a);
+    }
+}
+
+static void init_values(void) {
+    JSON_Value *vs[] = {
+        json_value_init_object(), json_value_init_array(), json_value_init_string("x"),
+        json_value_init_string_with_len("a\0b", 3), json_value_init_number(1e308),
+        json_value_init_boolean(1), json_value_init_null(),
+    };
+    for (size_t i = 0; i < sizeof vs / sizeof *vs; i++) { serialize_all(vs[i]); json_value_free(vs[i]); }
+    json_value_free(json_value_init_string(NULL));
+    json_value_free(json_value_init_number(__builtin_nan("")));   // invalid number -> NULL
+}
+
 static void test_one(const unsigned char *data, size_t len) {
+    if (len < 1) return;
+    unsigned flags = data[0];
+    data++; len--;
     char *s = malloc(len + 1);              // parson needs a NUL-terminated string
     memcpy(s, data, len); s[len] = 0;
-    JSON_Value *v = json_parse_string(s);
+
+    json_set_escape_slashes(flags & 1);
+    json_set_float_serialization_format((flags & 2) ? "%.17g" : NULL);
+
+    JSON_Value *v = (flags & 4) ? json_parse_string_with_comments(s) : json_parse_string(s);
     if (v) {
-        char *out = json_serialize_to_string(v);
-        json_free_serialized_string(out);
-        JSON_Object *o = json_value_get_object(v);
-        if (o) { json_object_dotget_string(o, "a.b"); json_object_dotget_number(o, "a.0.c"); }
+        walk(v, 0);
+        serialize_all(v);
+
+        JSON_Value *copy = json_value_deep_copy(v);
+        if (copy) {
+            json_value_equals(v, copy);
+            json_validate(v, copy);              // v as schema, copy as value
+            json_validate(copy, v);
+            if (flags & 8) mutate(copy);
+            json_value_equals(v, copy);
+            json_validate(v, copy);
+            serialize_all(copy);
+            json_value_free(copy);
+        }
+        if (flags & 16) {                        // file round trip (rare: slower)
+            char path[64];
+            snprintf(path, sizeof path, "/tmp/fuzz_parson_%d.json", (int)getpid());
+            if (json_serialize_to_file(v, path) == JSONSuccess) {
+                JSON_Value *r = json_parse_file(path); json_value_free(r);
+                r = json_parse_file_with_comments(path); json_value_free(r);
+            }
+            json_serialize_to_file_pretty(v, path);
+            unlink(path);
+        }
+        if (flags & 32) mutate(v);
         json_value_free(v);
     }
+    if (flags & 64) init_values();
     free(s);
 }
 
