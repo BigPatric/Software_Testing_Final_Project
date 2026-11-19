@@ -1,7 +1,8 @@
 // Harness over (nearly) all of parson's public API.
 //  - afl-clang-fast: AFL++ persistent mode (__AFL_LOOP)
 //  - plain clang (coverage build): replays each file named in argv
-// Input layout: byte 0 = option flags, bytes 1.. = JSON text.
+// Input layout: byte 0 = option flags, bytes 1-2 = fault-injection index (12 bits used),
+// bytes 3.. = JSON text.
 #include "../parson/parson.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,27 @@
 #include <unistd.h>
 
 #define MAX_DEPTH 40
+#define HEADER_LEN 3
+
+/* ---- Allocation fault injection and leak check -------------------------------------
+ * parson allocates through two global function pointers. We install this wrapper pair
+ * once at startup and never swap it, because swapping while parson values are alive would
+ * free memory with the wrong function. What changes per input is only the state below. */
+static size_t g_alloc_n;    /* parson allocations so far in this input */
+static size_t g_fail_at;    /* make the Nth allocation fail; 0 = never fail */
+static long   g_live;       /* parson allocations not yet freed */
+
+static void *fi_malloc(size_t n) {
+    if (g_fail_at && ++g_alloc_n == g_fail_at) return NULL;   /* exactly one failure */
+    void *p = malloc(n);
+    if (p) g_live++;
+    return p;
+}
+static void fi_free(void *p) { if (p) { g_live--; free(p); } }
+
+/* Own `val` again if a call that normally takes ownership of it failed. parson's setters
+ * and appenders leave the value with the caller on failure. */
+static void own(JSON_Status st, JSON_Value *val) { if (st != JSONSuccess) json_value_free(val); }
 
 /* Dereference the first byte of a returned string so ASan notices a bad pointer.
  * NULL is allowed (parson returns NULL on type mismatch). */
@@ -169,13 +191,13 @@ static void mutate(JSON_Value *v) {
         json_object_set_number(o, "n", 1.5);
         json_object_set_boolean(o, "b", 1);
         json_object_set_null(o, "z");
-        json_object_set_value(o, "v", json_value_init_array());
+        { JSON_Value *nv = json_value_init_array(); own(json_object_set_value(o, "v", nv), nv); }
         json_object_dotset_string(o, "x.y.s", "str");
         json_object_dotset_string_with_len(o, "x.y.sl", "abc", 3);
         json_object_dotset_number(o, "x.y.n", -2);
         json_object_dotset_boolean(o, "x.y.b", 0);
         json_object_dotset_null(o, "x.y.z");
-        json_object_dotset_value(o, "x.w", json_value_init_object());
+        { JSON_Value *nv = json_value_init_object(); own(json_object_dotset_value(o, "x.w", nv), nv); }
         // use existing keys: overwrite and remove them
         size_t n = json_object_get_count(o);
         if (n > 0) {
@@ -199,7 +221,7 @@ static void mutate(JSON_Value *v) {
         json_array_append_number(a, 3);
         json_array_append_boolean(a, 0);
         json_array_append_null(a);
-        json_array_append_value(a, json_value_init_object());
+        { JSON_Value *nv = json_value_init_object(); own(json_array_append_value(a, nv), nv); }
         size_t n = json_array_get_count(a);
         if (n > 0) {
             json_array_replace_string(a, 0, "r");
@@ -207,7 +229,7 @@ static void mutate(JSON_Value *v) {
             json_array_replace_number(a, 0, 9);
             json_array_replace_boolean(a, 0, 1);
             json_array_replace_null(a, 0);
-            json_array_replace_value(a, 0, json_value_init_string("v"));
+            { JSON_Value *nv = json_value_init_string("v"); own(json_array_replace_value(a, 0, nv), nv); }
             json_array_remove(a, 0);
         }
         json_array_replace_null(a, 1000);
@@ -229,13 +251,17 @@ static void init_values(void) {
     json_value_free(json_value_init_number(__builtin_nan("")));   // invalid number -> NULL
 }
 
-/* Run one fuzz input: byte 0 is the flags byte, the rest is JSON text (see DECISION.md).
+/* Run one fuzz input: byte 0 is the flags byte, bytes 1-2 pick which parson allocation
+ * fails (12 bits, 0 = none), the rest is JSON text (see DECISION.md).
  * Parses it, walks the tree, serializes, deep-copies, compares, validates, and optionally
- * mutates or round-trips through a file, depending on the flags. */
+ * mutates or round-trips through a file, depending on the flags. After everything is freed
+ * it aborts if any parson allocation is still live (a leak, typically on an error path). */
 static void test_one(const unsigned char *data, size_t len) {
-    if (len < 1) return;
+    if (len < HEADER_LEN) return;
     unsigned flags = data[0];
-    data++; len--;
+    g_alloc_n = 0;
+    g_fail_at = data[1] | ((size_t)(data[2] & 0x0F) << 8);
+    data += HEADER_LEN; len -= HEADER_LEN;
     char *s = malloc(len + 1);              // parson needs a NUL-terminated string
     memcpy(s, data, len); s[len] = 0;
 
@@ -276,6 +302,12 @@ static void test_one(const unsigned char *data, size_t len) {
     }
     if (flags & 64) init_values();
     free(s);
+
+    json_set_float_serialization_format(NULL);   // frees parson's global copy of the format
+    if (g_live != 0) {
+        fprintf(stderr, "LEAK: %ld parson allocation(s) still live (fail_at=%zu)\n", g_live, g_fail_at);
+        abort();
+    }
 }
 
 #ifdef __AFL_FUZZ_TESTCASE_LEN
@@ -283,6 +315,7 @@ __AFL_FUZZ_INIT();
 /* AFL++ build: persistent mode. AFL++ places each test case in shared memory and
  * __AFL_LOOP re-runs test_one() up to 10000 times per process before restarting. */
 int main(void) {
+    json_set_allocation_functions(fi_malloc, fi_free);   // once, before any parson allocation
     __AFL_INIT();
     unsigned char *buf = __AFL_FUZZ_TESTCASE_BUF;
     while (__AFL_LOOP(10000)) {
@@ -294,6 +327,7 @@ int main(void) {
 #else
 /* Coverage build (plain clang): replay each file named in argv through test_one(). */
 int main(int argc, char **argv) {
+    json_set_allocation_functions(fi_malloc, fi_free);
     for (int i = 1; i < argc; i++) {
         FILE *f = fopen(argv[i], "rb");
         if (!f) continue;
