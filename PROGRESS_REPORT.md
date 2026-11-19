@@ -8,7 +8,7 @@ Target: **parson** (C JSON library), commit `ec53fb6`. Method: AFL++ + ASan, cov
 | Toolchain | Docker image `aflplusplus/aflplusplus` pinned by digest (Ubuntu 24.04, AFL++ 5.04a, LLVM 20.1.2). `llvm-cov` and `llvm-profdata` match the compiler. Reasons in `DECISION.md`. |
 | Scripts | `docker/Dockerfile`, `run.sh` (container launcher, CPU pinning, non-root user), `build.sh` (builds `fuzz_asan` and `fuzz_cov`), `coverage.sh` (replay a queue, report, HTML). |
 | Harness | `harness/fuzz_parse.c` covers nearly all of parson's public API (98.6% of functions). A 3-byte header selects options (flags byte, then a 12-bit `fail_at`). `feed_strings()` passes fuzz-derived strings (raw input, tree keys and values) to `init_string*`, `set_string*`, `dotset_string*`, `append_string*` and `replace_string*`, which reaches the UTF-8 validator. A wrapper allocator fails the Nth parson allocation, and a per-input check aborts on any leaked parson allocation. Flag bit 7 adds comparison and validation against unrelated values, out-of-range indexes, NaN and infinity numbers, NULL-argument calls, file-error cases and a custom number serializer. The same source builds with `afl-clang-fast` (persistent mode) or plain clang (replay). |
-| Seeds | Readable JSON in `seeds/` (7 files, 5 of them themed: strings/escapes, numbers, nesting, dotted keys, comments). `tools/make_corpus.sh` generates `corpus/` (35 files: 5 headers per seed, flags `00`, `ff` and `0c` with no failure, plus `ff` with the 7th and the 90th allocation failing). `strings_escapes.json` now holds real escape sequences. |
+| Seeds | Readable JSON in `seeds/` (8 files: 6 themed, namely strings/escapes, numbers, nesting, dotted keys, comments and a 2050-level deep nesting seed, plus the 2 original ones). `tools/make_corpus.sh` generates `corpus/` (40 files: 5 headers per seed, flags `00`, `ff` and `0c` with no failure, plus `ff` with the 7th and the 90th allocation failing). `strings_escapes.json` now holds real escape sequences. |
 | Pilot 1 | Old harness, 5 min, 1 core: 5.05M execs (~16.8k/s), 720 queue entries, **0 crashes, 0 hangs**. |
 | Pilot 2 | New harness, 10 min, 1 core: 8.54M execs (~14.2k/s), 899 queue entries, 38 cycles, stability 99.17%, **0 crashes, 0 hangs**. |
 | Pilot 3 | Fault injection and leak check, 10 min, 1 core: 9.44M execs (~15.7k/s), 890 queue entries, 49 cycles, stability 99.64%, **0 crashes, 0 hangs**. |
@@ -38,7 +38,8 @@ Reports are in `cov/pilot1/`, `cov/pilot2/` and `cov/pilot3/` (`report.txt`, `ht
 3. **Addressed in the harness, not yet measured by a pilot:** the 135 lines left after pilot 3 were mostly comparison and validation on unrelated values, file I/O errors, NULL-argument guards, the number-serializer hook and the surrogate-pair branch. All have inputs or calls now (commit `0536f02`). About 30 lines of defensive code are not expected to be reachable.
 4. **Fixed:** `seeds/strings_escapes.json` held literal characters instead of the escape sequences I wrote, so it never exercised escape handling, and an earlier claim that it did was wrong. The cause appears to be that escape sequences typed into my tool-call text are decoded before they reach the file (the same thing happened to this report). The seed was rewritten with the backslashes built in code and checked.
 5. **Found: NULL-pointer crash in parson.** `json_parse_string_with_comments(NULL)` crashes in `strdup`, while `json_parse_string(NULL)` returns NULL. It needs a caller passing NULL, so severity is low. It is left out of the harness. It has not been minimized or reported to the maintainers.
-6. **Still open:** no seed nests deeper than parson's limit of 2048, so that check in `parse_value` is not reached. `fail_at` is capped at 4095, so on large inputs later allocations cannot be made to fail.
+6. **Fixed:** `seeds/deep_nesting.json` nests 2050 arrays, one past parson's `MAX_NESTING` of 2048 (depth 2049 is accepted, 2050 is rejected, tested directly). Its corpus files hit the limit check in `parse_value`. Because it is just past the limit, mutation is unlikely to produce a valid document at the limit, so parsing at depth 2048 itself is not exercised.
+7. **Still open:** `fail_at` is capped at 4095, so on large inputs later allocations cannot be made to fail.
 7. **Speed cost:** execs/sec fell from ~16.8k (pilot 1) to ~14.2k (pilot 2) and was ~15.7k in pilot 3, as each input does more work.
 
 ## Decisions (`DECISION.md`)
@@ -49,7 +50,7 @@ Reports are in `cov/pilot1/`, `cov/pilot2/` and `cov/pilot3/` (`report.txt`, `ht
 - Readable `seeds/` with a generated, gitignored `corpus/`.
 
 ## Commits
-`10fc3c9` DECISION.md · `263e14f` Docker, harness, coverage scripts · `9c0e147` extended harness · `50efcfd` decisions · `44ee42c` seeds/ + generator · `3232a11` docstrings · `f5834d5` `feed_strings()` and the 5 themed seeds · `9df5fd2` earlier version of this report · `738e2e1` report with pilot 3 · `1317457` fault injection and leak check · `5b5f698` DECISION.md for the 3-byte header · `0536f02` bit 7 harness additions and seed fix · `b5dfb74` .gitignore
+`10fc3c9` DECISION.md · `263e14f` Docker, harness, coverage scripts · `9c0e147` extended harness · `50efcfd` decisions · `44ee42c` seeds/ + generator · `3232a11` docstrings · `f5834d5` `feed_strings()` and the 5 themed seeds · `9df5fd2` earlier version of this report · `738e2e1` report with pilot 3 · `1317457` fault injection and leak check · `5b5f698` DECISION.md for the 3-byte header · `0536f02` bit 7 harness additions and seed fix · `b5dfb74` .gitignore · `861936f` report update · `ff2c6be` deep nesting seed
 
 ## Uncommitted
 - `test-edge-cases.json` (user's reference file; not used directly as a seed)
@@ -61,10 +62,10 @@ Pilot 3 ran before the bit 7 additions and before the corpus switched its all-on
 - Zero crashes in 25 minutes of total pilot time says little about parson's safety. Pilot 3 is a modest negative result: no leak or memory error in the allocation-failure paths over 9.4M inputs.
 - The classification of the 310 lines comes from reading the source. Only the `is_decimal` and surrogate-pair cases were tested by running an input, and my first guess for `is_decimal` (`-0x1F`) was wrong.
 - `verify_utf8_sequence` has 4 uncovered lines in pilot 3 that pilot 2 covered. I assume run-to-run variance and have not confirmed it.
+- No fuzzing run has used the latest harness (bit 7 additions) or the deep nesting seed. Their effect was checked only by replaying the seeds, so the best measured fuzzing result is still pilot 3 on the earlier harness.
 - The Week 1 plan is done. Setup and the harness are ahead of the Week 2 plan, and we have a first pilot report from Week 3.
 
 ## Next
-1. Run a 10-minute pilot on the latest harness and compare it with pilot 3.
-2. Add a deep-nesting seed (more than 2048 levels).
-3. Minimize the `json_parse_string_with_comments(NULL)` crash and report it to the parson maintainers.
-4. Longer runs, then the final 5-run campaigns with a fixed time budget.
+1. Treat the harness and corpus as final for now (decision: they are good enough), and do not run another pilot.
+2. Minimize the `json_parse_string_with_comments(NULL)` crash and report it to the parson maintainers.
+3. Longer runs, then the final 5-run campaigns with a fixed time budget.
