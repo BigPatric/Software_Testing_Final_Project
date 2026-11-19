@@ -14,6 +14,47 @@
  * NULL is allowed (parson returns NULL on type mismatch). */
 static void touch_str(const char *s) { if (s) { volatile char c = s[0]; (void)c; } }
 
+/* Remaining number of strings walk() may feed to feed_strings() for the current input,
+ * so a document with thousands of strings does not slow every execution. */
+static int g_feed_budget;
+
+/* Pass fuzz-derived bytes through every parson call that takes a caller-supplied string:
+ * json_value_init_string*, object set/dotset (as both key and value), array append/replace.
+ * These calls run parson's UTF-8 validator (is_valid_utf8), which the parse path does not,
+ * so this is the only way the fuzzer can reach it. Invalid UTF-8 is expected and must be
+ * rejected cleanly. `str` may contain NUL bytes; `len` excludes the terminator. */
+static void feed_strings(const char *str, size_t len) {
+    if (!str || len > 4096) return;
+    char *z = malloc(len + 1);                  // NUL-terminated copy for the non-_with_len calls
+    memcpy(z, str, len); z[len] = 0;
+
+    JSON_Value *a = json_value_init_string_with_len(str, len);   // NULL if not valid UTF-8
+    if (a) { json_free_serialized_string(json_serialize_to_string(a)); json_value_free(a); }
+    JSON_Value *b = json_value_init_string(z);
+    if (b) { json_free_serialized_string(json_serialize_to_string(b)); json_value_free(b); }
+
+    JSON_Value *ov = json_value_init_object();
+    JSON_Object *o = json_value_get_object(ov);
+    json_object_set_string_with_len(o, z, str, len);
+    json_object_set_string(o, "k", z);
+    json_object_dotset_string_with_len(o, z, str, len);
+    json_object_dotset_string(o, "a.b", z);
+    json_object_set_number(o, z, 1);
+    json_free_serialized_string(json_serialize_to_string(ov));
+    json_value_free(ov);
+
+    JSON_Value *av = json_value_init_array();
+    JSON_Array *ar = json_value_get_array(av);
+    json_array_append_string_with_len(ar, str, len);
+    json_array_append_string(ar, z);
+    json_array_replace_string_with_len(ar, 0, str, len);
+    json_array_replace_string(ar, 1, z);
+    json_free_serialized_string(json_serialize_to_string(av));
+    json_value_free(av);
+
+    free(z);
+}
+
 /* Forward declaration: walk() and walk_object()/walk_array() are mutually recursive. */
 static void walk(const JSON_Value *v, int depth);
 
@@ -26,6 +67,7 @@ static void walk_object(const JSON_Object *o, int depth) {
     for (size_t i = 0; i < n && i < 64; i++) {
         const char *k = json_object_get_name(o, i);
         if (!k) continue;
+        if (g_feed_budget > 0) { g_feed_budget--; feed_strings(k, strlen(k)); }
         json_object_get_value_at(o, i);
         json_object_has_value(o, k);
         json_object_has_value_of_type(o, k, JSONString);
@@ -82,7 +124,8 @@ static void walk(const JSON_Value *v, int depth) {
     switch (json_value_get_type(v)) {
     case JSONObject: walk_object(json_value_get_object(v), depth); json_object(v); break;
     case JSONArray:  walk_array(json_value_get_array(v), depth);  json_array(v);  break;
-    case JSONString: touch_str(json_value_get_string(v)); json_value_get_string_len(v);
+    case JSONString: if (g_feed_budget > 0) { g_feed_budget--; feed_strings(json_value_get_string(v), json_value_get_string_len(v)); }
+                     touch_str(json_value_get_string(v)); json_value_get_string_len(v);
                      touch_str(json_string(v)); json_string_len(v); break;
     case JSONNumber: json_value_get_number(v); json_number(v); break;
     case JSONBoolean: json_value_get_boolean(v); json_boolean(v); break;
@@ -195,6 +238,9 @@ static void test_one(const unsigned char *data, size_t len) {
     data++; len--;
     char *s = malloc(len + 1);              // parson needs a NUL-terminated string
     memcpy(s, data, len); s[len] = 0;
+
+    g_feed_budget = 16;
+    feed_strings(s, len);                   // raw input bytes, even when it is not valid JSON
 
     json_set_escape_slashes(flags & 1);
     json_set_float_serialization_format((flags & 2) ? "%.17g" : NULL);

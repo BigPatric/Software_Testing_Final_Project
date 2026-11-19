@@ -1,0 +1,7 @@
+/* leading block comment */
+{
+  // line comment
+  "a": 1, /* inline */ "b": [1, /* c */ 2],
+  "c": "x // not a comment", "d": "/* nor this */"
+} // trailing
+/* end */
