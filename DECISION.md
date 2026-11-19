@@ -26,3 +26,11 @@ The `stable` tag can move, so always reference the digest.
 - Both members need Docker installed.
 - Use `--user $(id -u):$(id -g)` to avoid root-owned output files.
 - AFL++ may need `AFL_SKIP_CPUFREQ=1` and `AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1`, or a host `core_pattern` change.
+
+# Decision: parson is cloned and pinned by `PARSON_VERSION`, not a submodule
+
+`parson/` is gitignored. `PARSON_VERSION` records the commit we use. It is documentation only, and nothing reads it. To reproduce, clone `kgabis/parson` and check out that commit by hand. We chose this over a git submodule to keep the repo simple.
+
+# Decision: flags byte in the harness input
+
+Byte 0 of every fuzz input is a flags byte, and bytes 1.. are the JSON text. This is a harness design choice, not an AFL++ feature. AFL++ only mutates bytes, so encoding options in the input lets it explore many parson configurations with one binary (escape slashes, float format, comments, mutation, file round trip). Seeds and crash files carry the prefix, so skip the first byte when reading a crash by hand. Bit meanings are in `test_one()` in `harness/fuzz_parse.c`.
