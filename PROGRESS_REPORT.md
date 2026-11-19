@@ -7,8 +7,8 @@ Target: **parson** (C JSON library), commit `ec53fb6`. Method: AFL++ + ASan, cov
 |---|---|
 | Toolchain | Docker image `aflplusplus/aflplusplus` pinned by digest (Ubuntu 24.04, AFL++ 5.04a, LLVM 20.1.2). `llvm-cov` and `llvm-profdata` match the compiler. Reasons in `DECISION.md`. |
 | Scripts | `docker/Dockerfile`, `run.sh` (container launcher, CPU pinning, non-root user), `build.sh` (builds `fuzz_asan` and `fuzz_cov`), `coverage.sh` (replay a queue, report, HTML). |
-| Harness | `harness/fuzz_parse.c` covers nearly all of parson's public API (98.6% of functions). A 3-byte header selects options (flags byte, then a 12-bit `fail_at`). `feed_strings()` passes fuzz-derived strings (raw input, tree keys and values) to `init_string*`, `set_string*`, `dotset_string*`, `append_string*` and `replace_string*`, which reaches the UTF-8 validator. A wrapper allocator fails the Nth parson allocation, and a per-input check aborts on any leaked parson allocation. The same source builds with `afl-clang-fast` (persistent mode) or plain clang (replay). |
-| Seeds | Readable JSON in `seeds/` (7 files, 5 of them themed: strings/escapes, numbers, nesting, dotted keys, comments). `tools/make_corpus.sh` generates `corpus/` (35 files: 5 headers per seed). |
+| Harness | `harness/fuzz_parse.c` covers nearly all of parson's public API (98.6% of functions). A 3-byte header selects options (flags byte, then a 12-bit `fail_at`). `feed_strings()` passes fuzz-derived strings (raw input, tree keys and values) to `init_string*`, `set_string*`, `dotset_string*`, `append_string*` and `replace_string*`, which reaches the UTF-8 validator. A wrapper allocator fails the Nth parson allocation, and a per-input check aborts on any leaked parson allocation. Flag bit 7 adds comparison and validation against unrelated values, out-of-range indexes, NaN and infinity numbers, NULL-argument calls, file-error cases and a custom number serializer. The same source builds with `afl-clang-fast` (persistent mode) or plain clang (replay). |
+| Seeds | Readable JSON in `seeds/` (7 files, 5 of them themed: strings/escapes, numbers, nesting, dotted keys, comments). `tools/make_corpus.sh` generates `corpus/` (35 files: 5 headers per seed, flags `00`, `ff` and `0c` with no failure, plus `ff` with the 7th and the 90th allocation failing). `strings_escapes.json` now holds real escape sequences. |
 | Pilot 1 | Old harness, 5 min, 1 core: 5.05M execs (~16.8k/s), 720 queue entries, **0 crashes, 0 hangs**. |
 | Pilot 2 | New harness, 10 min, 1 core: 8.54M execs (~14.2k/s), 899 queue entries, 38 cycles, stability 99.17%, **0 crashes, 0 hangs**. |
 | Pilot 3 | Fault injection and leak check, 10 min, 1 core: 9.44M execs (~15.7k/s), 890 queue entries, 49 cycles, stability 99.64%, **0 crashes, 0 hangs**. |
@@ -24,6 +24,9 @@ Target: **parson** (C JSON library), commit `ec53fb6`. Method: AFL++ + ASan, cov
 | After pilot 2 (10 min, new harness) | 84.8% | 84.8% |
 | 35-file corpus with fault injection, no fuzzing | 80.5% | 68.2% |
 | After pilot 3 (10 min, fault injection) | **93.4%** | **91.5%** |
+| Latest harness and fixed seed, no fuzzing | 85.9% | 72.8% |
+
+The last row is seeds only (functions reach 100%), measured after the bit 7 additions. No pilot has been run on the latest harness yet, so it is not comparable to the pilot rows.
 
 Pilot 3 reaches 95.5% of regions and 99.3% of functions. Pilot 3 differs from pilot 2 in the corpus (35 files against 21), the fault injection and the throughput, so the gain cannot be assigned to the injection alone. The error paths are hit, though: the cleanup blocks in `json_value_deep_copy` ran 35, 5 and 2 times, where they ran 0 times before. Each row is a single run.
 
@@ -32,15 +35,11 @@ Reports are in `cov/pilot1/`, `cov/pilot2/` and `cov/pilot3/` (`report.txt`, `ht
 ## Gaps
 1. **Fixed:** the UTF-8 validator (`verify_utf8_sequence`, `is_valid_utf8`) never saw multibyte input because the harness passed only fixed ASCII strings. With `feed_strings()` it runs on both valid and invalid input. In pilot 2 the invalid-sequence branches ran thousands of times (for example `is_valid_utf8` returned false 5,530 times), with no ASan errors.
 2. **Classified, mostly addressed:** I read the source around the 310 lines left uncovered after pilot 2. By cause: allocation failure 132 (43%), NULL-argument guards 57 (18%), valid but unexercised calls 63 (20%), defensive or unreachable code 58 (19%). Fault injection targets the first group. Pilot 3 left 135 lines uncovered.
-3. **Still open (about 135 lines):**
-   - `json_value_equals` and `json_validate` on unrelated values (about 18 lines)
-   - file I/O errors: missing or empty file, write failure on `/dev/full` (about 23 lines)
-   - NULL-argument guards (about 20 lines)
-   - the number-serializer hook (3 lines)
-   - the surrogate-pair branch in `parse_utf16` (6 lines)
-   - defensive code (about 30 lines)
-4. **Seed defect:** `seeds/strings_escapes.json` holds `Aé世` and `🌍` as literal characters, not the `Aé世` and `🌍` escapes I wrote. I don't know which step decoded them. A test with real escapes reaches the surrogate-pair line. The seed has never exercised escape sequences, and an earlier claim that it did was wrong.
-5. **Speed cost:** execs/sec fell from ~16.8k (pilot 1) to ~14.2k (pilot 2) and was ~15.7k in pilot 3, as each input does more work.
+3. **Addressed in the harness, not yet measured by a pilot:** the 135 lines left after pilot 3 were mostly comparison and validation on unrelated values, file I/O errors, NULL-argument guards, the number-serializer hook and the surrogate-pair branch. All have inputs or calls now (commit `0536f02`). About 30 lines of defensive code are not expected to be reachable.
+4. **Fixed:** `seeds/strings_escapes.json` held literal characters instead of the escape sequences I wrote, so it never exercised escape handling, and an earlier claim that it did was wrong. The cause appears to be that escape sequences typed into my tool-call text are decoded before they reach the file (the same thing happened to this report). The seed was rewritten with the backslashes built in code and checked.
+5. **Found: NULL-pointer crash in parson.** `json_parse_string_with_comments(NULL)` crashes in `strdup`, while `json_parse_string(NULL)` returns NULL. It needs a caller passing NULL, so severity is low. It is left out of the harness. It has not been minimized or reported to the maintainers.
+6. **Still open:** no seed nests deeper than parson's limit of 2048, so that check in `parse_value` is not reached. `fail_at` is capped at 4095, so on large inputs later allocations cannot be made to fail.
+7. **Speed cost:** execs/sec fell from ~16.8k (pilot 1) to ~14.2k (pilot 2) and was ~15.7k in pilot 3, as each input does more work.
 
 ## Decisions (`DECISION.md`)
 - Docker with a pinned image digest.
@@ -50,13 +49,12 @@ Reports are in `cov/pilot1/`, `cov/pilot2/` and `cov/pilot3/` (`report.txt`, `ht
 - Readable `seeds/` with a generated, gitignored `corpus/`.
 
 ## Commits
-`10fc3c9` DECISION.md · `263e14f` Docker, harness, coverage scripts · `9c0e147` extended harness · `50efcfd` decisions · `44ee42c` seeds/ + generator · `3232a11` docstrings · `f5834d5` `feed_strings()` and the 5 themed seeds · `9df5fd2` earlier version of this report
+`10fc3c9` DECISION.md · `263e14f` Docker, harness, coverage scripts · `9c0e147` extended harness · `50efcfd` decisions · `44ee42c` seeds/ + generator · `3232a11` docstrings · `f5834d5` `feed_strings()` and the 5 themed seeds · `9df5fd2` earlier version of this report · `738e2e1` report with pilot 3 · `1317457` fault injection and leak check · `5b5f698` DECISION.md for the 3-byte header · `0536f02` bit 7 harness additions and seed fix · `b5dfb74` .gitignore
 
 ## Uncommitted
-- **Fault injection:** the changes to `harness/fuzz_parse.c` and `tools/make_corpus.sh`. The committed harness is still the one with a single flags byte, so pilot 3 cannot be reproduced from the repository yet.
-- `DECISION.md` (updated for the 3-byte header and fault injection)
 - `test-edge-cases.json` (user's reference file; not used directly as a seed)
-- `.vscode/`
+
+Pilot 3 ran before the bit 7 additions and before the corpus switched its all-on flags byte from `7f` to `ff`, so it cannot be reproduced exactly from the current repository.
 
 ## Caveats
 - All figures come from single short runs (30 s to 10 min). They show the pipeline works. They are not the 5-run baseline the proposal requires.
@@ -66,7 +64,7 @@ Reports are in `cov/pilot1/`, `cov/pilot2/` and `cov/pilot3/` (`report.txt`, `ht
 - The Week 1 plan is done. Setup and the harness are ahead of the Week 2 plan, and we have a first pilot report from Week 3.
 
 ## Next
-1. Fix `seeds/strings_escapes.json` with real escape sequences, and add a deep-nesting seed (more than 2048 levels).
-2. Add the open harness items: validate and equals on unrelated values, NULL-argument calls, out-of-range indexes, NaN numbers, file-error cases, the number-serializer hook.
-3. Commit the fault-injection harness, `make_corpus.sh` and `DECISION.md`.
+1. Run a 10-minute pilot on the latest harness and compare it with pilot 3.
+2. Add a deep-nesting seed (more than 2048 levels).
+3. Minimize the `json_parse_string_with_comments(NULL)` crash and report it to the parson maintainers.
 4. Longer runs, then the final 5-run campaigns with a fixed time budget.
