@@ -31,10 +31,18 @@ The `stable` tag can move, so always reference the digest.
 
 `parson/` is gitignored. `PARSON_VERSION` records the commit we use. It is documentation only, and nothing reads it. To reproduce, clone `kgabis/parson` and check out that commit by hand. We chose this over a git submodule to keep the repo simple.
 
-# Decision: flags byte in the harness input
+# Decision: header bytes in the harness input
 
-Byte 0 of every fuzz input is a flags byte, and bytes 1.. are the JSON text. This is a harness design choice, not an AFL++ feature. AFL++ only mutates bytes, so encoding options in the input lets it explore many parson configurations with one binary (escape slashes, float format, comments, mutation, file round trip). Seeds and crash files carry the prefix, so skip the first byte when reading a crash by hand. Bit meanings are in `test_one()` in `harness/fuzz_parse.c`.
+Every fuzz input starts with a 3-byte header, and bytes 3.. are the JSON text. This is a harness design choice, not an AFL++ feature. AFL++ only mutates bytes, so encoding options in the input lets it explore many parson configurations with one binary. Seeds and crash files carry the header, so skip the first 3 bytes when reading a crash by hand.
+- **Byte 0, flags:** escape slashes, float format, comments, mutation, file round trip. Bit meanings are in `test_one()` in `harness/fuzz_parse.c`.
+- **Bytes 1-2, `fail_at`:** low byte plus the low 4 bits of the next byte (12 bits, 0 to 4095). See the next decision.
+
+(The header was a single flags byte until the fault-injection change.)
+
+# Decision: allocation fault injection and a leak check
+
+The harness installs a wrapper allocator once at startup through `json_set_allocation_functions` and never swaps it, because swapping while parson values are alive would free memory with the wrong function. Per input, `fail_at` makes exactly the Nth parson allocation return NULL (0 means none). After everything is freed, the harness aborts if any parson allocation is still live, so a leak on an error path becomes an AFL++ crash. LeakSanitizer is not used, because it only reports at process exit and a persistent-mode process exits every 10,000 inputs. Reason: about 43% of the lines uncovered before this change were allocation-failure branches that normal inputs cannot reach.
 
 # Decision: readable seeds in `seeds/`, generated `corpus/`
 
-Hand-edit seeds as plain `.json` in `seeds/`. `tools/make_corpus.sh` generates `corpus/` (gitignored) by prefixing each seed with flags bytes `00`, `7f` and `0c`. Run it after changing any seed and before fuzzing. AFL++ reads `corpus/`, never `seeds/`.
+Hand-edit seeds as plain `.json` in `seeds/`. `tools/make_corpus.sh` generates `corpus/` (gitignored) by prefixing each seed with 5 headers: flags `00`, `7f` and `0c` with no failure, plus `7f` with the 7th and the 90th allocation failing. Run it after changing any seed and before fuzzing. AFL++ reads `corpus/`, never `seeds/`.
