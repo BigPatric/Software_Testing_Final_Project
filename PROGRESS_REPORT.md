@@ -6,7 +6,7 @@ Target: **parson** (C JSON library), commit `ec53fb6`. Method: AFL++ + ASan, cov
 | Area | Result |
 |---|---|
 | Toolchain | Docker image `aflplusplus/aflplusplus` pinned by digest (Ubuntu 24.04, AFL++ 5.04a, LLVM 20.1.2). `llvm-cov` and `llvm-profdata` match the compiler. Reasons in `DECISION.md`. |
-| Scripts | `docker/Dockerfile`, `run.sh` (container launcher, CPU pinning, non-root user), `build.sh` (builds `fuzz_asan` and `fuzz_cov`), `coverage.sh` (replay a queue, report, HTML). |
+| Scripts | `docker/Dockerfile`, `run.sh` (container launcher, CPU pinning, non-root user), `build.sh` (builds `fuzz_asan` and `fuzz_cov`), `coverage.sh` (replay a queue, report, HTML). `tools/run_campaign.sh` launches N parallel AFL++ runs (default 5 runs of 4 hours, each on its own E-core, fixed seed per run) and refuses stale builds, uncommitted tracked changes and mixed P/E or SMT-sharing cores. `tools/collect.sh` builds the per-run table and the median and range summary (coverage, crashes, time to first crash, execs/s). |
 | Harness | `harness/fuzz_parse.c` covers nearly all of parson's public API (98.6% of functions). A 3-byte header selects options (flags byte, then a 12-bit `fail_at`). `feed_strings()` passes fuzz-derived strings (raw input, tree keys and values) to `init_string*`, `set_string*`, `dotset_string*`, `append_string*` and `replace_string*`, which reaches the UTF-8 validator. A wrapper allocator fails the Nth parson allocation, and a per-input check aborts on any leaked parson allocation. Flag bit 7 adds comparison and validation against unrelated values, out-of-range indexes, NaN and infinity numbers, NULL-argument calls, file-error cases and a custom number serializer. The same source builds with `afl-clang-fast` (persistent mode) or plain clang (replay). |
 | Seeds | Readable JSON in `seeds/` (8 files: 6 themed, namely strings/escapes, numbers, nesting, dotted keys, comments and a 2050-level deep nesting seed, plus the 2 original ones). `tools/make_corpus.sh` generates `corpus/` (40 files: 5 headers per seed, flags `00`, `ff` and `0c` with no failure, plus `ff` with the 7th and the 90th allocation failing). `strings_escapes.json` now holds real escape sequences. |
 | Pilot 1 | Old harness, 5 min, 1 core: 5.05M execs (~16.8k/s), 720 queue entries, **0 crashes, 0 hangs**. |
@@ -50,7 +50,7 @@ Reports are in `cov/pilot1/`, `cov/pilot2/` and `cov/pilot3/` (`report.txt`, `ht
 - Readable `seeds/` with a generated, gitignored `corpus/`.
 
 ## Commits
-`10fc3c9` DECISION.md · `263e14f` Docker, harness, coverage scripts · `9c0e147` extended harness · `50efcfd` decisions · `44ee42c` seeds/ + generator · `3232a11` docstrings · `f5834d5` `feed_strings()` and the 5 themed seeds · `9df5fd2` earlier version of this report · `738e2e1` report with pilot 3 · `1317457` fault injection and leak check · `5b5f698` DECISION.md for the 3-byte header · `0536f02` bit 7 harness additions and seed fix · `b5dfb74` .gitignore · `861936f` report update · `ff2c6be` deep nesting seed
+`10fc3c9` DECISION.md · `263e14f` Docker, harness, coverage scripts · `9c0e147` extended harness · `50efcfd` decisions · `44ee42c` seeds/ + generator · `3232a11` docstrings · `f5834d5` `feed_strings()` and the 5 themed seeds · `9df5fd2` earlier version of this report · `738e2e1` report with pilot 3 · `1317457` fault injection and leak check · `5b5f698` DECISION.md for the 3-byte header · `0536f02` bit 7 harness additions and seed fix · `b5dfb74` .gitignore · `861936f` report update · `ff2c6be` deep nesting seed · `0820723` report update · `c0d9469` campaign and collect scripts
 
 ## Uncommitted
 - `test-edge-cases.json` (user's reference file; not used directly as a seed)
@@ -63,9 +63,15 @@ Pilot 3 ran before the bit 7 additions and before the corpus switched its all-on
 - The classification of the 310 lines comes from reading the source. Only the `is_decimal` and surrogate-pair cases were tested by running an input, and my first guess for `is_decimal` (`-0x1F`) was wrong.
 - `verify_utf8_sequence` has 4 uncovered lines in pilot 3 that pilot 2 covered. I assume run-to-run variance and have not confirmed it.
 - No fuzzing run has used the latest harness (bit 7 additions) or the deep nesting seed. Their effect was checked only by replaying the seeds, so the best measured fuzzing result is still pilot 3 on the earlier harness.
+- The machine is an i5-1235U hybrid CPU: logical CPUs 0-3 are P-cores (two hyperthreaded cores), 4-11 are eight E-cores. All pilots ran on CPU 2, a P-core thread. The campaign uses E-cores 4-8, which are identical and one thread per core, so the runs are equal, but throughput will be much lower than in the pilots (a 10-second test on E-cores gave about 2.5-2.8k execs/s including startup, against 15-16k in the pilots). The pilot numbers cannot be compared with the campaign.
+- The cores are on the `powersave` governor with energy preference `power`. The scripts do not change this, so it has to be set before the campaign (and restored afterwards). The laptop is a 15 W part, so sustained load may throttle, equally across the parallel runs.
+- The two scripts were tested with dry runs, a 10-second two-run launch and a 10-second collect with coverage. Crash-time parsing was tested with made-up crash files. The dirty-tree and stale-build refusals, the stop command and runs longer than 10 seconds were not tested.
+- Run length: in pilot 3 the run had 99.5% of its final edges after 2 minutes and 99.9% after 7.5 minutes, so coverage is expected to saturate early and the long runs mainly serve crash discovery. This is evidence for the earlier harness only. In a 10-second test the latest harness and corpus already reached about 94% lines and 91% branches, so the 5 runs will probably differ little in coverage.
 - The Week 1 plan is done. Setup and the harness are ahead of the Week 2 plan, and we have a first pilot report from Week 3.
 
 ## Next
 1. Treat the harness and corpus as final for now (decision: they are good enough), and do not run another pilot.
 2. Minimize the `json_parse_string_with_comments(NULL)` crash and report it to the parson maintainers.
-3. Longer runs, then the final 5-run campaigns with a fixed time budget.
+3. Before the campaign: set the energy preference of CPUs 4-8 to `performance`, keep the laptop on AC power and awake, and make sure tracked files are committed.
+4. Run `tools/run_campaign.sh` (5 runs, 4 hours each, CPUs 4-8; 2 hours if time is short), then `tools/collect.sh -c` for the table.
+5. Triage any crashes with an ASan build (skip the 3-byte header when reading a crash file), deduplicate by stack trace, and report confirmed bugs upstream.
