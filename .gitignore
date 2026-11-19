@@ -3,3 +3,4 @@ build/
 runs/
 parson/
 cov/
+corpus/

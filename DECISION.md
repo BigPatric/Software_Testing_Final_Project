@@ -34,3 +34,7 @@ The `stable` tag can move, so always reference the digest.
 # Decision: flags byte in the harness input
 
 Byte 0 of every fuzz input is a flags byte, and bytes 1.. are the JSON text. This is a harness design choice, not an AFL++ feature. AFL++ only mutates bytes, so encoding options in the input lets it explore many parson configurations with one binary (escape slashes, float format, comments, mutation, file round trip). Seeds and crash files carry the prefix, so skip the first byte when reading a crash by hand. Bit meanings are in `test_one()` in `harness/fuzz_parse.c`.
+
+# Decision: readable seeds in `seeds/`, generated `corpus/`
+
+Hand-edit seeds as plain `.json` in `seeds/`. `tools/make_corpus.sh` generates `corpus/` (gitignored) by prefixing each seed with flags bytes `00`, `7f` and `0c`. Run it after changing any seed and before fuzzing. AFL++ reads `corpus/`, never `seeds/`.
