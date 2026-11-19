@@ -45,4 +45,4 @@ The harness installs a wrapper allocator once at startup through `json_set_alloc
 
 # Decision: readable seeds in `seeds/`, generated `corpus/`
 
-Hand-edit seeds as plain `.json` in `seeds/`. `tools/make_corpus.sh` generates `corpus/` (gitignored) by prefixing each seed with 5 headers: flags `00`, `7f` and `0c` with no failure, plus `7f` with the 7th and the 90th allocation failing. Run it after changing any seed and before fuzzing. AFL++ reads `corpus/`, never `seeds/`.
+Hand-edit seeds as plain `.json` in `seeds/`. `tools/make_corpus.sh` generates `corpus/` (gitignored) by prefixing each seed with 5 headers: flags `00`, `ff` and `0c` with no failure, plus `ff` with the 7th and the 90th allocation failing. Run it after changing any seed and before fuzzing. AFL++ reads `corpus/`, never `seeds/`.

@@ -251,6 +251,147 @@ static void init_values(void) {
     json_value_free(json_value_init_number(__builtin_nan("")));   // invalid number -> NULL
 }
 
+/* Compare and validate `v` against values it is not a copy of: fixed documents of every type,
+ * and a copy of itself with one element changed or removed. Reaches the type-mismatch,
+ * element-differs and missing-key branches of json_value_equals and json_validate. */
+static void cross_compare(const JSON_Value *v) {
+    static const char *docs[] = {
+        "{\"a\":1}", "[1,2,3]", "\"s\"", "1", "true", "null",
+        "{\"a\":2,\"b\":[1]}", "[1,[2],{\"k\":\"v\"}]",
+    };
+    for (size_t i = 0; i < sizeof docs / sizeof *docs; i++) {
+        JSON_Value *o = json_parse_string(docs[i]);
+        if (!o) continue;
+        json_value_equals(v, o); json_value_equals(o, v);
+        json_validate(v, o);     json_validate(o, v);
+        json_value_free(o);
+    }
+    JSON_Value *c = json_value_deep_copy(v);
+    if (!c) return;
+    JSON_Object *o = json_value_get_object(c);
+    JSON_Array *a = json_value_get_array(c);
+    if (o && json_object_get_count(o) > 0) {
+        const char *k0 = json_object_get_name(o, 0);
+        char *k = k0 ? strdup(k0) : NULL;
+        if (k) {
+            json_object_set_number(o, k, 424242.5);          // same key, different value
+            json_value_equals(v, c); json_validate(v, c); json_validate(c, v);
+            json_object_remove(o, k);                        // key now missing from the value
+            json_validate(v, c); json_value_equals(v, c);
+            free(k);
+        }
+    } else if (a && json_array_get_count(a) > 0) {
+        json_array_replace_number(a, 0, 424242.5);           // same index, different element
+        json_value_equals(v, c); json_validate(v, c); json_validate(c, v);
+        json_array_remove(a, 0);
+        json_validate(v, c); json_value_equals(v, c);
+    }
+    json_value_free(c);
+}
+
+/* Out-of-range indexes and non-finite numbers on freshly built containers.
+ * parson must refuse these cleanly and free anything it was handed. */
+static void oob_and_nan(void) {
+    JSON_Value *ov = json_value_init_object();
+    JSON_Value *av = json_value_init_array();
+    JSON_Object *o = json_value_get_object(ov);
+    JSON_Array *a = json_value_get_array(av);
+    json_array_append_number(a, 1);
+    json_array_append_string(a, "s");
+    json_object_set_number(o, "n", 1);
+    size_t n = json_array_get_count(a) + 5;                  // past the end
+    json_array_replace_string(a, n, "x");
+    json_array_replace_string_with_len(a, n, "x", 1);
+    json_array_replace_number(a, n, 1);
+    json_array_replace_boolean(a, n, 1);
+    json_array_replace_null(a, n);
+    json_array_remove(a, n);
+    json_object_get_name(o, 99);
+    json_object_get_value_at(o, 99);
+    double bad[] = { __builtin_nan(""), __builtin_inf(), -__builtin_inf() };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        json_array_replace_number(a, 0, bad[i]);
+        json_array_append_number(a, bad[i]);
+        json_object_set_number(o, "x", bad[i]);
+        json_object_dotset_number(o, "p.q", bad[i]);
+    }
+    json_value_free(ov);
+    json_value_free(av);
+}
+
+/* Call API entry points that guard against NULL arguments, with NULL. Only functions whose
+ * source checks for NULL are listed, so a crash here points at parson, not at misuse. */
+static void null_args(void) {
+    const char *path = "/tmp/fuzz_parson_null.json";   // never created: calls fail before fopen
+    json_parse_string(NULL);
+    /* Not json_parse_string_with_comments(NULL): it calls strdup(NULL) and crashes, unlike
+     * json_parse_string(NULL). Known parson inconsistency, left out so the fuzzer can go on. */
+    json_object_get_name(NULL, 0);
+    json_object_get_value_at(NULL, 0);
+    json_object_get_wrapping_value(NULL);
+    json_array_get_wrapping_value(NULL);
+    json_value_init_string_with_len(NULL, 0);
+    json_value_deep_copy(NULL);
+    json_free_serialized_string(json_serialize_to_string(NULL));
+    json_free_serialized_string(json_serialize_to_string_pretty(NULL));
+    json_serialize_to_file(NULL, path);
+    json_serialize_to_file_pretty(NULL, path);
+    json_array_clear(NULL);
+    json_array_append_value(NULL, NULL);
+    json_array_append_string(NULL, "x");
+    json_array_append_string_with_len(NULL, "x", 1);
+    json_array_append_number(NULL, 1);
+    json_array_append_boolean(NULL, 1);
+    json_array_append_null(NULL);
+    json_object_set_number(NULL, "k", 1);
+    json_object_set_boolean(NULL, "k", 1);
+    json_object_set_null(NULL, "k");
+    json_object_clear(NULL);
+    json_object_remove(NULL, "k");
+    json_validate(NULL, NULL);
+    JSON_Value *nv = json_value_init_object();
+    own(json_object_dotset_value(NULL, "a.b", nv), nv);
+}
+
+/* File-system error paths: missing file, empty file, unopenable output path, and a full disk
+ * (/dev/full accepts the open but fails the flush). */
+static void file_errors(void) {
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/fuzz_parson_%d_empty.json", (int)getpid());
+    json_value_free(json_parse_file("/nonexistent/fuzz.json"));
+    json_value_free(json_parse_file_with_comments("/nonexistent/fuzz.json"));
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fclose(f);
+        json_value_free(json_parse_file(path));                 // zero bytes read
+        json_value_free(json_parse_file_with_comments(path));
+        unlink(path);
+    }
+    JSON_Value *fv = json_value_init_object();
+    json_object_set_number(json_value_get_object(fv), "k", 1);
+    json_serialize_to_file(fv, "/nonexistent/dir/fuzz.json");
+    json_serialize_to_file_pretty(fv, "/nonexistent/dir/fuzz.json");
+    json_serialize_to_file(fv, "/dev/full");
+    json_serialize_to_file_pretty(fv, "/dev/full");
+    json_value_free(fv);
+}
+
+/* Custom number serializer for numser_hook(): fails on negative numbers so the serializer's
+ * error returns run. "%.3g" is at most about 10 bytes, well inside parson's 64-byte buffer. */
+static int fi_numser(double d, char *buf) {
+    if (d < 0) return -1;
+    return sprintf(buf, "%.3g", d);
+}
+
+/* Serialize with the custom number serializer installed, then remove it again. */
+static void numser_hook(const JSON_Value *v) {
+    json_set_number_serialization_function(fi_numser);
+    JSON_Value *av = json_parse_string("[1,-1,2.5,-0.5,{\"x\":-3}]");
+    if (av) { serialize_all(av); json_value_free(av); }
+    if (v) serialize_all(v);
+    json_set_number_serialization_function(NULL);
+}
+
 /* Run one fuzz input: byte 0 is the flags byte, bytes 1-2 pick which parson allocation
  * fails (12 bits, 0 = none), the rest is JSON text (see DECISION.md).
  * Parses it, walks the tree, serializes, deep-copies, compares, validates, and optionally
@@ -298,9 +439,15 @@ static void test_one(const unsigned char *data, size_t len) {
             unlink(path);
         }
         if (flags & 32) mutate(v);
+        if (flags & 128) { cross_compare(v); numser_hook(v); }
         json_value_free(v);
     }
     if (flags & 64) init_values();
+    if (flags & 128) {
+        oob_and_nan();
+        null_args();
+        if (flags & 16) file_errors();       // file-system calls: only with the file flag
+    }
     free(s);
 
     json_set_float_serialization_format(NULL);   // frees parson's global copy of the format
