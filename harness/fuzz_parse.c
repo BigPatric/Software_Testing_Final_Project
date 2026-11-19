@@ -10,10 +10,16 @@
 
 #define MAX_DEPTH 40
 
+/* Dereference the first byte of a returned string so ASan notices a bad pointer.
+ * NULL is allowed (parson returns NULL on type mismatch). */
 static void touch_str(const char *s) { if (s) { volatile char c = s[0]; (void)c; } }
 
+/* Forward declaration: walk() and walk_object()/walk_array() are mutually recursive. */
 static void walk(const JSON_Value *v, int depth);
 
+/* Call every object getter on up to 64 members of `o`, using each member's own key
+ * (plain and dotted lookups, has_value checks), then a few fixed dotted paths.
+ * Recurses into children via walk(). */
 static void walk_object(const JSON_Object *o, int depth) {
     size_t n = json_object_get_count(o);
     json_object_get_wrapping_value(o);
@@ -50,6 +56,8 @@ static void walk_object(const JSON_Object *o, int depth) {
     json_object_dotget_value(o, "a..b");
 }
 
+/* Call every array getter on up to 64 elements of `a`, plus one out-of-range index,
+ * and recurse into each element via walk(). */
 static void walk_array(const JSON_Array *a, int depth) {
     size_t n = json_array_get_count(a);
     json_array_get_wrapping_value(a);
@@ -65,6 +73,8 @@ static void walk_array(const JSON_Array *a, int depth) {
     }
 }
 
+/* Dispatch on the value's type and call the matching getters (value_get_*, json_*).
+ * Stops at MAX_DEPTH so deeply nested input does not overflow the harness's own stack. */
 static void walk(const JSON_Value *v, int depth) {
     if (!v || depth > MAX_DEPTH) return;
     json_value_get_parent(v);
@@ -80,6 +90,8 @@ static void walk(const JSON_Value *v, int depth) {
     }
 }
 
+/* Serialize `v` every supported way: to string, pretty string, and to a buffer
+ * (exact size, and too small, which must fail cleanly). Skips buffers of 1 MiB or more. */
 static void serialize_all(const JSON_Value *v) {
     char *s = json_serialize_to_string(v);
     json_free_serialized_string(s);
@@ -102,6 +114,9 @@ static void serialize_all(const JSON_Value *v) {
     }
 }
 
+/* Exercise the modifying API on `v`: set/dotset/remove/clear for objects, and
+ * append/replace/remove/clear for arrays, on both new and existing keys and indexes.
+ * Empties the container at the end. Does nothing for scalar values. */
 static void mutate(JSON_Value *v) {
     JSON_Object *o = json_value_get_object(v);
     JSON_Array *a = json_value_get_array(v);
@@ -158,6 +173,8 @@ static void mutate(JSON_Value *v) {
     }
 }
 
+/* Build one value of every kind from scratch (json_value_init_*), serialize it, and free it.
+ * Also tries NULL string and NaN number, which parson must reject. */
 static void init_values(void) {
     JSON_Value *vs[] = {
         json_value_init_object(), json_value_init_array(), json_value_init_string("x"),
@@ -169,6 +186,9 @@ static void init_values(void) {
     json_value_free(json_value_init_number(__builtin_nan("")));   // invalid number -> NULL
 }
 
+/* Run one fuzz input: byte 0 is the flags byte, the rest is JSON text (see DECISION.md).
+ * Parses it, walks the tree, serializes, deep-copies, compares, validates, and optionally
+ * mutates or round-trips through a file, depending on the flags. */
 static void test_one(const unsigned char *data, size_t len) {
     if (len < 1) return;
     unsigned flags = data[0];
@@ -214,6 +234,8 @@ static void test_one(const unsigned char *data, size_t len) {
 
 #ifdef __AFL_FUZZ_TESTCASE_LEN
 __AFL_FUZZ_INIT();
+/* AFL++ build: persistent mode. AFL++ places each test case in shared memory and
+ * __AFL_LOOP re-runs test_one() up to 10000 times per process before restarting. */
 int main(void) {
     __AFL_INIT();
     unsigned char *buf = __AFL_FUZZ_TESTCASE_BUF;
@@ -224,6 +246,7 @@ int main(void) {
     return 0;
 }
 #else
+/* Coverage build (plain clang): replay each file named in argv through test_one(). */
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         FILE *f = fopen(argv[i], "rb");
