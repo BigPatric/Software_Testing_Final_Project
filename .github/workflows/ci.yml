@@ -28,6 +28,10 @@ concurrency:
 jobs:
   build-and-smoke:
     runs-on: ubuntu-latest
+    # The container's default shell is dash (sh); our scripts use bash features (pipefail).
+    defaults:
+      run:
+        shell: bash
     # Same image the campaign uses, pinned by digest (see docker/Dockerfile / DECISION.md).
     container:
       image: aflplusplus/aflplusplus@sha256:4616a24e6e6d78ee6610c1b05f8719536925e246df0f3a112e0f405e3b97c825
