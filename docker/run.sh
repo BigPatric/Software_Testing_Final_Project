@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 IMAGE=parson-fuzz
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" docker/
 TTY=(); [ -t 0 ] && TTY=(-it)
-exec docker run --rm "${TTY[@]}" \
+# "${TTY[@]+...}" guard: bash 3.2 (macOS default) errors on "${TTY[@]}" for an empty array under set -u.
+exec docker run --rm "${TTY[@]+"${TTY[@]}"}" \
   --user "$(id -u):$(id -g)" \
   --cpuset-cpus="${CPU:-0}" \
   -v "$PWD":/work \
