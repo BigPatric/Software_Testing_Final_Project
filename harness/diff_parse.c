@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>   /* read(), used by the __AFL_FUZZ_TESTCASE_LEN macro */
 
 enum { NE = 0, EQ = 1, SKIP = 2 };
 
