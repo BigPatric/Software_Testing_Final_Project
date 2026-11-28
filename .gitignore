@@ -6,3 +6,4 @@ cov/
 corpus/
 .vscode/
 default.profraw
+cJSON/

@@ -13,6 +13,7 @@ on:
       - 'docker/**'
       - 'seeds/**'
       - 'PARSON_VERSION'
+      - 'CJSON_VERSION'
       - '.github/workflows/ci.yml'
   pull_request:
   workflow_dispatch:
@@ -58,7 +59,7 @@ jobs:
           git -C parson checkout --quiet "$commit"
           git -C parson rev-parse HEAD
 
-      - name: Build fuzz_asan and fuzz_cov
+      - name: Build fuzz_asan, fuzz_cov, fuzz_cmplog, fuzz_ubsan
         run: docker/build.sh
 
       - name: Generate corpus
@@ -67,7 +68,7 @@ jobs:
       - name: Smoke-fuzz (${{ github.event.inputs.fuzz_seconds || '60' }}s)
         run: |
           set -euo pipefail
-          afl-fuzz -V "$FUZZ_SECONDS" -m none -x tools/json.dict -i corpus -o out -- ./build/fuzz_asan
+          afl-fuzz -V "$FUZZ_SECONDS" -m none -x tools/json.dict -c ./build/fuzz_cmplog -i corpus -o out -- ./build/fuzz_asan
           stats=out/default/fuzzer_stats
           execs=$(sed -n 's/^execs_done *: *//p' "$stats")
           crashes=$(sed -n 's/^saved_crashes *: *//p' "$stats")
@@ -111,5 +112,70 @@ jobs:
             out/default/crashes
             cov/report.txt
             cov/html
+          if-no-files-found: ignore
+          retention-days: 14
+
+  diff-smoke:
+    # Differential test: parson vs cJSON. A crash here means a SEMANTIC disagreement
+    # (both parsers accept, trees differ) or a memory error -- a real finding.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: aflplusplus/aflplusplus@sha256:4616a24e6e6d78ee6610c1b05f8719536925e246df0f3a112e0f405e3b97c825
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '60' }}
+      AFL_SKIP_CPUFREQ: '1'
+      AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: '1'
+      AFL_NO_AFFINITY: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone parson and cJSON at their pinned commits
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          pc=$(grep -oE '[0-9a-f]{40}' PARSON_VERSION)
+          cc=$(grep -oE '[0-9a-f]{40}' CJSON_VERSION)
+          git clone --quiet https://github.com/kgabis/parson.git parson
+          git -C parson checkout --quiet "$pc"
+          git clone --quiet https://github.com/DaveGamble/cJSON.git cJSON
+          git -C cJSON checkout --quiet "$cc"
+          echo "parson $pc / cJSON $cc"
+
+      - name: Build diff binaries
+        run: docker/build_diff.sh
+
+      - name: Diff smoke-fuzz (${{ github.event.inputs.fuzz_seconds || '60' }}s)
+        run: |
+          set -euo pipefail
+          afl-fuzz -V "$FUZZ_SECONDS" -m none -x tools/json.dict -i seeds -o out_diff -- ./build/diff_asan
+          stats=out_diff/default/fuzzer_stats
+          execs=$(sed -n 's/^execs_done *: *//p' "$stats")
+          crashes=$(sed -n 's/^saved_crashes *: *//p' "$stats")
+          ar=$(./build/diff_repro seeds/*.json 2>&1 | sed -n 's/^accept\/reject disagreements: //p')
+          {
+            echo "### Differential (parson vs cJSON)"
+            echo "- duration: ${FUZZ_SECONDS}s"
+            echo "- execs_done: $execs"
+            echo "- disagreement crashes: $crashes"
+            echo "- accept/reject on seeds (expected, not a crash): $ar"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "${execs:-0}" -gt 0 || { echo "::error::diff target did not execute"; exit 1; }
+          if [ "${crashes:-0}" -ne 0 ]; then
+            echo "::error::differential disagreement found -- triage out_diff/default/crashes/"
+            exit 1
+          fi
+
+      - name: Upload diff artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diff-smoke-${{ github.run_id }}
+          path: |
+            out_diff/default/fuzzer_stats
+            out_diff/default/crashes
           if-no-files-found: ignore
           retention-days: 14
