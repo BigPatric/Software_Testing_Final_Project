@@ -59,7 +59,7 @@ jobs:
           git -C parson checkout --quiet "$commit"
           git -C parson rev-parse HEAD
 
-      - name: Build fuzz_asan and fuzz_cov
+      - name: Build fuzz_asan, fuzz_cov, fuzz_cmplog, fuzz_ubsan
         run: docker/build.sh
 
       - name: Generate corpus
@@ -68,7 +68,7 @@ jobs:
       - name: Smoke-fuzz (${{ github.event.inputs.fuzz_seconds || '60' }}s)
         run: |
           set -euo pipefail
-          afl-fuzz -V "$FUZZ_SECONDS" -m none -x tools/json.dict -i corpus -o out -- ./build/fuzz_asan
+          afl-fuzz -V "$FUZZ_SECONDS" -m none -x tools/json.dict -c ./build/fuzz_cmplog -i corpus -o out -- ./build/fuzz_asan
           stats=out/default/fuzzer_stats
           execs=$(sed -n 's/^execs_done *: *//p' "$stats")
           crashes=$(sed -n 's/^saved_crashes *: *//p' "$stats")

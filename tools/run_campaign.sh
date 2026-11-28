@@ -24,6 +24,7 @@ die() { echo "error: $*" >&2; exit 1; }
 
 # ---- checks: everything that would make the runs unequal or unreproducible ----------------
 [ -x build/fuzz_asan ] || die "build/fuzz_asan is missing. Run: docker/run.sh docker/build.sh"
+[ -x build/fuzz_cmplog ] || die "build/fuzz_cmplog is missing. Run: docker/run.sh docker/build.sh"
 [ -n "$(ls -A corpus 2>/dev/null)" ] || die "corpus/ is empty. Run: tools/make_corpus.sh"
 [ -f tools/json.dict ] || die "tools/json.dict is missing."
 [ ! harness/fuzz_parse.c -nt build/fuzz_asan ] || die "harness is newer than build/fuzz_asan. Rebuild it."
@@ -75,7 +76,7 @@ fi
 # ---- launch ---------------------------------------------------------------------------------
 for i in $(seq 1 "$N"); do
   cpu=$((C + i - 1))
-  cmd=(docker/run.sh afl-fuzz -V "$T" -s "$i" -x tools/json.dict -i corpus -o "$P$i" -- ./build/fuzz_asan)
+  cmd=(docker/run.sh afl-fuzz -V "$T" -s "$i" -x tools/json.dict -c ./build/fuzz_cmplog -i corpus -o "$P$i" -- ./build/fuzz_asan)
   echo "run $i: CPU=$cpu ${cmd[*]}"
   if [ "$DRY" = 0 ]; then
     # < /dev/null keeps run.sh from adding -it when launched from an interactive shell

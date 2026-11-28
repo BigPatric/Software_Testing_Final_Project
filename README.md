@@ -36,14 +36,15 @@ Generated directories, all gitignored: `parson/`, `cJSON/`, `build/`, `corpus/`,
 git clone https://github.com/kgabis/parson.git
 git -C parson checkout ec53fb6528b45811df9db0db22cab96a94a96a11
 
-# 2. Build the three binaries: fuzz_asan (AFL++ + ASan), fuzz_cov (llvm-cov), fuzz_ubsan (UBSan replay)
+# 2. Build the four binaries: fuzz_asan (AFL++ + ASan), fuzz_cov (llvm-cov),
+#    fuzz_cmplog (CMPLOG/RedQueen) and fuzz_ubsan (UBSan replay)
 docker/run.sh docker/build.sh
 
 # 3. Generate corpus/ from seeds/
 tools/make_corpus.sh
 
-# 4. Short single run to check the setup (60 s), with the JSON dictionary
-docker/run.sh afl-fuzz -V 60 -x tools/json.dict -i corpus -o runs/smoke -- ./build/fuzz_asan
+# 4. Short single run to check the setup (60 s), with the dictionary and CMPLOG
+docker/run.sh afl-fuzz -V 60 -x tools/json.dict -c ./build/fuzz_cmplog -i corpus -o runs/smoke -- ./build/fuzz_asan
 
 # 5. Coverage of what that run found
 docker/run.sh docker/coverage.sh runs/smoke/default/queue cov/smoke
@@ -69,7 +70,7 @@ tools/collect.sh -p runs/final -n 5 -c # per-run table plus median/range summary
 - tracked files have uncommitted changes (override with `ALLOW_DIRTY=1`),
 - the chosen CPUs are not distinct physical cores with the same max clock (override with `FORCE=1`).
 
-Each run uses the JSON token dictionary `tools/json.dict` (`afl-fuzz -x`). It records the git commit, image ID, binary hash and CPU settings in `runs/final_campaign.txt`. To stop all runs: `kill $(cat runs/final_pids.txt)`.
+Each run uses the JSON token dictionary `tools/json.dict` (`afl-fuzz -x`) and the CMPLOG binary (`afl-fuzz -c ./build/fuzz_cmplog`). It records the git commit, image ID, binary hash and CPU settings in `runs/final_campaign.txt`. To stop all runs: `kill $(cat runs/final_pids.txt)`.
 
 `collect.sh` writes `runs/final_summary.md` and `runs/final_summary.csv` with line and branch coverage, saved crashes, time to first crash and execs/s for each run.
 
