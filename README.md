@@ -9,17 +9,19 @@ We fuzz [parson](https://github.com/kgabis/parson), a small C JSON library that 
 | Path | Contents |
 |---|---|
 | `harness/fuzz_parse.c` | Fuzzing harness that exercises nearly all of parson's public API, with allocation fault injection and a per-input leak check |
+| `harness/diff_parse.c` | Differential harness: parson vs cJSON on the same input (see `findings/diff_parson_vs_cjson.md`) |
 | `seeds/` | Readable JSON seed files (hand-edited) |
-| `docker/` | Pinned AFL++ image and scripts to build, run and measure coverage |
+| `docker/` | Pinned AFL++ image and scripts to build (`build.sh`, `build_diff.sh`), run and measure coverage |
 | `tools/` | Corpus generator, campaign launcher, results collector, AFL++ JSON dictionary (`json.dict`) and UBSan replay (`replay_ubsan.sh`) |
 | `findings/` | Minimal bug reproducers and upstream issue drafts |
 | `.github/workflows/ci.yml` | CI: build + short smoke-fuzz + UBSan replay + coverage on every push/PR |
 | `PARSON_VERSION` | The parson commit we fuzz |
+| `CJSON_VERSION` | The cJSON commit used as the differential reference |
 | `DECISION.md` | Design decisions and the reasons for them |
 | `PROGRESS_REPORT.md` | Current status, pilot results and coverage numbers |
 | `Group6_Proposal.md` | Project proposal |
 
-Generated directories, all gitignored: `parson/`, `build/`, `corpus/`, `runs/`, `cov/`.
+Generated directories, all gitignored: `parson/`, `cJSON/`, `build/`, `corpus/`, `runs/`, `cov/`.
 
 ## Requirements
 
@@ -94,6 +96,17 @@ docker/run.sh ./build/fuzz_asan < 'runs/final1/default/crashes/<crash file>'
 ```
 
 Outside afl-fuzz the ASan build reads one input from stdin and prints a stack trace if it crashes. You can also replay files through the coverage build: `docker/run.sh build/fuzz_cov <file>...`. AFL++ deduplicates crashes by coverage only, so group them by stack trace before counting distinct bugs.
+
+## Differential testing (parson vs cJSON)
+
+`harness/diff_parse.c` feeds the same raw JSON to parson and to [cJSON](https://github.com/DaveGamble/cJSON) and aborts on a *semantic* disagreement (both accept, trees differ). Accept/reject differences are counted, not treated as crashes (parsers differ legitimately at the edges). Details and findings in `findings/diff_parson_vs_cjson.md`.
+
+```sh
+git clone https://github.com/DaveGamble/cJSON.git   # pin to CJSON_VERSION
+docker/run.sh docker/build_diff.sh                  # build/diff_asan, build/diff_repro
+docker/run.sh afl-fuzz -V 3600 -x tools/json.dict -i seeds -o runs/diff1 -- ./build/diff_asan
+docker/run.sh ./build/diff_repro seeds/*.json       # replay + accept/reject summary
+```
 
 ## Status
 

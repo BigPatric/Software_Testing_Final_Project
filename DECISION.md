@@ -57,3 +57,9 @@ Two cheap additions that do not change the harness logic:
 # Decision: CI smoke-fuzz on every push/PR
 
 `.github/workflows/ci.yml` runs inside the same digest-pinned AFL++ image. It clones parson at the `PARSON_VERSION` commit, builds all three binaries, regenerates the corpus, smoke-fuzzes for 60 s (failing on any crash), replays corpus and queue through UBSan, and reports line/branch coverage. It is a build-breakage and regression guard, **not** the evaluation campaign (5 x 4 h on dedicated equal cores, run by hand). Inline steps are pinned to `bash`, because the image's default shell is dash and the scripts use `set -o pipefail`.
+
+# Decision: differential testing against cJSON
+
+`harness/diff_parse.c` feeds the same raw bytes (no header) to parson's `json_parse_string` and to cJSON's `cJSON_Parse`, and compares. cJSON was chosen as the reference because, like parson, it is a small single-file C JSON library that drops into the same build. It is cloned and pinned by `CJSON_VERSION`, the same way parson is.
+
+The oracle **aborts only on a semantic disagreement** — both parsers accept but their value trees differ — because that is the high-signal case. Accept/reject disagreements are counted but not treated as crashes by default: JSON parsers legitimately differ at the edges (nesting limits, trailing data, leading zeros, and duplicate keys — parson rejects duplicate keys at `parson.c:606`, cJSON keeps them; RFC 8259 permits both). `docker/build_diff.sh strict` turns accept/reject into aborts for a separate exploratory run. Value comparison is tri-state (equal / differ / skip); objects with non-unique keys are skipped rather than judged, and numbers compare with a small relative tolerance. The diff target fuzzes with `-i seeds` directly, since the raw seed files are valid inputs.
