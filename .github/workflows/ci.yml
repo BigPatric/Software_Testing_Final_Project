@@ -1,0 +1,115 @@
+name: fuzz-smoke
+
+# Build + a short smoke-fuzz on every push/PR. This is NOT the evaluation campaign
+# (that is 5 x 4h on dedicated E-cores, run by hand with tools/run_campaign.sh). CI only
+# proves the harness still builds, the corpus still generates, the target actually fuzzes,
+# and reports line/branch coverage -- and it fails if the smoke run finds a crash.
+
+on:
+  push:
+    paths:
+      - 'harness/**'
+      - 'tools/**'
+      - 'docker/**'
+      - 'seeds/**'
+      - 'PARSON_VERSION'
+      - '.github/workflows/ci.yml'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: 'Smoke-fuzz duration (seconds)'
+        default: '60'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-latest
+    # The container's default shell is dash (sh); our scripts use bash features (pipefail).
+    defaults:
+      run:
+        shell: bash
+    # Same image the campaign uses, pinned by digest (see docker/Dockerfile / DECISION.md).
+    container:
+      image: aflplusplus/aflplusplus@sha256:4616a24e6e6d78ee6610c1b05f8719536925e246df0f3a112e0f405e3b97c825
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '60' }}
+      # llvm-cov / llvm-profdata are not on PATH in the stock image.
+      AFL_SKIP_CPUFREQ: '1'
+      AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: '1'
+      AFL_NO_AFFINITY: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Put LLVM 20 tools on PATH
+        run: echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
+
+      - name: Clone parson at the pinned commit
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          commit=$(grep -oE '[0-9a-f]{40}' PARSON_VERSION)
+          echo "pinned parson commit: $commit"
+          git clone --quiet https://github.com/kgabis/parson.git parson
+          git -C parson checkout --quiet "$commit"
+          git -C parson rev-parse HEAD
+
+      - name: Build fuzz_asan and fuzz_cov
+        run: docker/build.sh
+
+      - name: Generate corpus
+        run: tools/make_corpus.sh
+
+      - name: Smoke-fuzz (${{ github.event.inputs.fuzz_seconds || '60' }}s)
+        run: |
+          set -euo pipefail
+          afl-fuzz -V "$FUZZ_SECONDS" -m none -x tools/json.dict -i corpus -o out -- ./build/fuzz_asan
+          stats=out/default/fuzzer_stats
+          execs=$(sed -n 's/^execs_done *: *//p' "$stats")
+          crashes=$(sed -n 's/^saved_crashes *: *//p' "$stats")
+          echo "execs_done=$execs  saved_crashes=$crashes"
+          {
+            echo "### Smoke-fuzz"
+            echo "- duration: ${FUZZ_SECONDS}s"
+            echo "- execs_done: $execs"
+            echo "- saved_crashes: $crashes"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "${execs:-0}" -gt 0 || { echo "::error::target did not execute"; exit 1; }
+          if [ "${crashes:-0}" -ne 0 ]; then
+            echo "::error::smoke-fuzz found $crashes crash(es) -- triage out/default/crashes/"
+            exit 1
+          fi
+
+      - name: UBSan replay (corpus + smoke queue + crashes)
+        run: |
+          set -euo pipefail
+          tools/replay_ubsan.sh out/default/queue out/default/crashes
+          echo "### UBSan replay: no undefined behaviour" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Coverage (replay seeds + smoke queue)
+        run: |
+          set -euo pipefail
+          docker/coverage.sh out/default/queue cov
+          {
+            echo "### Coverage of parson.c (seeds + ${FUZZ_SECONDS}s queue)"
+            echo '```'
+            grep -E '^(Filename|TOTAL|-{3,})|parson\.c' cov/report.txt || cat cov/report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts (corpus, crashes, coverage)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-smoke-${{ github.run_id }}
+          path: |
+            out/default/fuzzer_stats
+            out/default/crashes
+            cov/report.txt
+            cov/html
+          if-no-files-found: ignore
+          retention-days: 14

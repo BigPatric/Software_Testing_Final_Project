@@ -46,3 +46,14 @@ The harness installs a wrapper allocator once at startup through `json_set_alloc
 # Decision: readable seeds in `seeds/`, generated `corpus/`
 
 Hand-edit seeds as plain `.json` in `seeds/`. `tools/make_corpus.sh` generates `corpus/` (gitignored) by prefixing each seed with 5 headers: flags `00`, `ff` and `0c` with no failure, plus `ff` with the 7th and the 90th allocation failing. Run it after changing any seed and before fuzzing. AFL++ reads `corpus/`, never `seeds/`.
+
+# Decision: UBSan replay and a JSON dictionary
+
+Two cheap additions that do not change the harness logic:
+
+- **UBSan replay (`build/fuzz_ubsan`, `tools/replay_ubsan.sh`).** A third binary built with `clang -fsanitize=undefined -fno-sanitize-recover=undefined`. It reuses the harness's replay `main()` (not AFL-instrumented) and is run over `corpus/` and each run's `queue`/`crashes` after a campaign. ASan catches memory errors; UBSan catches undefined behaviour it cannot see (integer and shift overflow, bad float-to-int casts, misaligned access), which matters for parson's number parsing. `-fno-sanitize-recover` turns any UB into an abort so a replay fails loudly and names the input. Replaying is deterministic and needs no extra fuzzing time.
+- **JSON dictionary (`tools/json.dict`).** An AFL++ `-x` dictionary of JSON tokens (structural characters, `true`/`false`/`null`, escapes including a surrogate pair, numbers, the UTF-8 BOM, comment markers, nesting runs). Byte mutation rarely assembles valid tokens on its own, so the dictionary helps the fuzzer reach deeper parse and serialize states. Used by both `tools/run_campaign.sh` and the CI smoke-fuzz.
+
+# Decision: CI smoke-fuzz on every push/PR
+
+`.github/workflows/ci.yml` runs inside the same digest-pinned AFL++ image. It clones parson at the `PARSON_VERSION` commit, builds all three binaries, regenerates the corpus, smoke-fuzzes for 60 s (failing on any crash), replays corpus and queue through UBSan, and reports line/branch coverage. It is a build-breakage and regression guard, **not** the evaluation campaign (5 x 4 h on dedicated equal cores, run by hand). Inline steps are pinned to `bash`, because the image's default shell is dash and the scripts use `set -o pipefail`.

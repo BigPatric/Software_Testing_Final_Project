@@ -11,7 +11,9 @@ We fuzz [parson](https://github.com/kgabis/parson), a small C JSON library that 
 | `harness/fuzz_parse.c` | Fuzzing harness that exercises nearly all of parson's public API, with allocation fault injection and a per-input leak check |
 | `seeds/` | Readable JSON seed files (hand-edited) |
 | `docker/` | Pinned AFL++ image and scripts to build, run and measure coverage |
-| `tools/` | Corpus generator, campaign launcher and results collector |
+| `tools/` | Corpus generator, campaign launcher, results collector, AFL++ JSON dictionary (`json.dict`) and UBSan replay (`replay_ubsan.sh`) |
+| `findings/` | Minimal bug reproducers and upstream issue drafts |
+| `.github/workflows/ci.yml` | CI: build + short smoke-fuzz + UBSan replay + coverage on every push/PR |
 | `PARSON_VERSION` | The parson commit we fuzz |
 | `DECISION.md` | Design decisions and the reasons for them |
 | `PROGRESS_REPORT.md` | Current status, pilot results and coverage numbers |
@@ -32,18 +34,21 @@ Generated directories, all gitignored: `parson/`, `build/`, `corpus/`, `runs/`, 
 git clone https://github.com/kgabis/parson.git
 git -C parson checkout ec53fb6528b45811df9db0db22cab96a94a96a11
 
-# 2. Build the fuzzing binary (build/fuzz_asan) and the coverage binary (build/fuzz_cov)
+# 2. Build the three binaries: fuzz_asan (AFL++ + ASan), fuzz_cov (llvm-cov), fuzz_ubsan (UBSan replay)
 docker/run.sh docker/build.sh
 
 # 3. Generate corpus/ from seeds/
 tools/make_corpus.sh
 
-# 4. Short single run to check the setup (60 s)
-docker/run.sh afl-fuzz -V 60 -i corpus -o runs/smoke -- ./build/fuzz_asan
+# 4. Short single run to check the setup (60 s), with the JSON dictionary
+docker/run.sh afl-fuzz -V 60 -x tools/json.dict -i corpus -o runs/smoke -- ./build/fuzz_asan
 
 # 5. Coverage of what that run found
 docker/run.sh docker/coverage.sh runs/smoke/default/queue cov/smoke
 # report: cov/smoke/report.txt, HTML: cov/smoke/html/index.html
+
+# 6. Replay the corpus and that run through UBSan (catches undefined behaviour ASan misses)
+docker/run.sh tools/replay_ubsan.sh runs/smoke/default/queue runs/smoke/default/crashes
 ```
 
 `docker/run.sh` with no arguments opens a shell in the container. The repo is mounted at `/work`, the container runs as your user, and `CPU=<n>` pins it to a CPU (default 0).
@@ -62,7 +67,7 @@ tools/collect.sh -p runs/final -n 5 -c # per-run table plus median/range summary
 - tracked files have uncommitted changes (override with `ALLOW_DIRTY=1`),
 - the chosen CPUs are not distinct physical cores with the same max clock (override with `FORCE=1`).
 
-It records the git commit, image ID, binary hash and CPU settings in `runs/final_campaign.txt`. To stop all runs: `kill $(cat runs/final_pids.txt)`.
+Each run uses the JSON token dictionary `tools/json.dict` (`afl-fuzz -x`). It records the git commit, image ID, binary hash and CPU settings in `runs/final_campaign.txt`. To stop all runs: `kill $(cat runs/final_pids.txt)`.
 
 `collect.sh` writes `runs/final_summary.md` and `runs/final_summary.csv` with line and branch coverage, saved crashes, time to first crash and execs/s for each run.
 
@@ -92,4 +97,4 @@ Outside afl-fuzz the ASan build reads one input from stdin and prints a stack tr
 
 ## Status
 
-See `PROGRESS_REPORT.md`. In short: the harness and corpus are final, three pilot runs found no crashes (best pilot: 93.4% line and 91.5% branch coverage of `parson.c`), and the 5-run campaign is next. We found one low-severity bug outside the harness: `json_parse_string_with_comments(NULL)` crashes, while `json_parse_string(NULL)` returns NULL.
+See `PROGRESS_REPORT.md`. In short: the harness and corpus are final, three pilot runs found no crashes (best pilot: 93.4% line and 91.5% branch coverage of `parson.c`), and the 5-run campaign is next. We found one low-severity bug outside the harness: `json_parse_string_with_comments(NULL)` crashes, while `json_parse_string(NULL)` returns NULL (reproducer and upstream issue draft in `findings/`).
