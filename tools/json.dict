@@ -1,0 +1,62 @@
+# AFL++ dictionary for parson's JSON grammar.
+# Pure byte mutation rarely assembles valid JSON tokens; these let the fuzzer splice
+# whole tokens in, reaching deeper parse/serialize states faster.
+# Used by tools/run_campaign.sh (afl-fuzz -x tools/json.dict) and the CI smoke-fuzz.
+# Format: name="value", \xNN for raw bytes. See afl-fuzz -x docs.
+
+# structural
+lbrace="{"
+rbrace="}"
+lbracket="["
+rbracket="]"
+colon=":"
+comma=","
+quote="\""
+
+# literals
+kw_true="true"
+kw_false="false"
+kw_null="null"
+
+# small objects / arrays
+obj_empty="{}"
+arr_empty="[]"
+obj_pair="{\"a\":"
+arr_nums="[1,2,3]"
+
+# strings and escapes (the parser's string path)
+str_empty="\"\""
+esc_quote="\\\""
+esc_backslash="\\\\"
+esc_slash="\\/"
+esc_b="\\b"
+esc_f="\\f"
+esc_n="\\n"
+esc_r="\\r"
+esc_t="\\t"
+esc_u="\\u0041"
+esc_surrogate="\\uD834\\uDD1E"
+esc_bad_u="\\uZZZZ"
+
+# numbers (number parsing / serialization)
+num_zero="0"
+num_neg="-1"
+num_frac="1.5"
+num_exp="1e10"
+num_exp_signed="-2.5E+3"
+num_big="1e308"
+num_tiny="1e-308"
+num_lead_zero="-0"
+
+# UTF-8 BOM (json_parse_string skips a leading BOM)
+bom="\xef\xbb\xbf"
+
+# comments (reached via the with-comments flag)
+cmt_block_open="/*"
+cmt_block_close="*/"
+cmt_line="//"
+
+# nesting helpers (push toward MAX_NESTING)
+deep_open="[[[[[[[[["
+deep_close="]]]]]]]]]"
+deep_obj="{\"a\":{\"a\":{\"a\":"

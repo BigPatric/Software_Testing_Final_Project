@@ -67,7 +67,7 @@ jobs:
       - name: Smoke-fuzz (${{ github.event.inputs.fuzz_seconds || '60' }}s)
         run: |
           set -euo pipefail
-          afl-fuzz -V "$FUZZ_SECONDS" -m none -i corpus -o out -- ./build/fuzz_asan
+          afl-fuzz -V "$FUZZ_SECONDS" -m none -x tools/json.dict -i corpus -o out -- ./build/fuzz_asan
           stats=out/default/fuzzer_stats
           execs=$(sed -n 's/^execs_done *: *//p' "$stats")
           crashes=$(sed -n 's/^saved_crashes *: *//p' "$stats")
@@ -83,6 +83,12 @@ jobs:
             echo "::error::smoke-fuzz found $crashes crash(es) -- triage out/default/crashes/"
             exit 1
           fi
+
+      - name: UBSan replay (corpus + smoke queue + crashes)
+        run: |
+          set -euo pipefail
+          tools/replay_ubsan.sh out/default/queue out/default/crashes
+          echo "### UBSan replay: no undefined behaviour" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Coverage (replay seeds + smoke queue)
         run: |
