@@ -60,3 +60,41 @@ A 2-run × 120 s smoke on this Mac (`runs/smoke`) completed cleanly: ~80k and ~9
 0 crashes, 0 hangs, 94.2–94.6% line and 91.3–91.7% branch coverage of `parson.c`, and
 `collect.sh` produced the summary table. This confirms the `run_campaign.sh → collect.sh`
 pipeline works end to end on arm64; it is not a baseline result.
+
+## Complementary campaign result (arm64, 5 × 4 h)
+
+Ran on an Apple Silicon **M4** under `caffeinate -dimsu`, native arm64, 5 independent runs
+(seeds 1..5) on vCPUs 0..4, 14400 s each, with the dictionary and CMPLOG, writing to
+`runs/mac1..5`. Metadata in `runs/mac_campaign.txt`; summary in `runs/mac_summary.md` /
+`runs/mac_summary.csv`. **This is a complementary data point, not the x86 i5-1235U baseline**
+(see the caveats above: different arch/codegen, no deterministic P/E pinning, VM overhead).
+
+| Run | Execs   | Execs/s | Queue | Cycles | Stability | Crashes | Hangs | Line % | Branch % |
+|-----|---------|---------|-------|--------|-----------|---------|-------|--------|----------|
+| 1   | 57.9 M  | 4024    | 1241  | 67     | 99.66%    | 0       | 0     | 97.00  | 94.55    |
+| 2   | 67.8 M  | 4711    | 1167  | 68     | 99.66%    | 0       | 0     | 97.00  | 94.80    |
+| 3   | 53.6 M  | 3725    | 1239  | 78     | 99.66%    | 0       | 0     | 96.90  | 94.80    |
+| 4   | 57.6 M  | 4002    | 1309  | 61     | 99.66%    | 0       | 0     | 96.90  | 94.80    |
+| 5   | 44.3 M  | 3074    | 1248  | 54     | 99.66%    | 0       | 0     | 96.90  | 94.80    |
+
+**Median / range over the 5 runs:**
+
+| Metric            | Median | Range            |
+|-------------------|--------|------------------|
+| Line coverage %   | 96.90  | 96.90 – 97.00    |
+| Branch coverage % | 94.80  | 94.55 – 94.80    |
+| Saved crashes     | 0      | 0 – 0            |
+| Execs/s           | 4002   | 3074 – 4711      |
+
+Observations:
+
+- **0 crashes, 0 hangs** across all 5 runs and ~281 M total executions. With UBSan replay,
+  differential testing vs cJSON, and CMPLOG all clean too, parson is robust under this harness.
+  The one known NULL-deref is on an invalid-API path (`json_parse_string_with_comments(NULL)`),
+  not reachable by the fuzzer from normal input.
+- **Coverage is tight across runs** (line 96.90–97.00%, branch 94.55–94.80%): the corpus has
+  saturated and run-to-run variance is small, which is the stability Klees et al. look for.
+- **execs/s is lower and noisier than bare metal** (3074–4711) — Docker Desktop VM + virtiofs
+  overhead, plus macOS QoS scheduling P/E cores non-deterministically. Performance numbers are
+  therefore **not** comparable to the x86 host; only crash/coverage findings carry over.
+- Stability 99.66% (persistent-mode harness, almost no unstable edges).
