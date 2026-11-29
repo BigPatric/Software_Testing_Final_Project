@@ -14,3 +14,10 @@ AFL_LLVM_CMPLOG=1 afl-clang-fast -g -O1 harness/fuzz_parse.c parson/parson.c -o 
 # Uses the same replay main() as fuzz_cov (plain clang, no AFL instrumentation).
 clang -g -O1 -fsanitize=undefined -fno-sanitize-recover=undefined \
   harness/fuzz_parse.c parson/parson.c -o build/fuzz_ubsan
+# LeakSanitizer replay binary: plain clang + ASan, run with ASAN_OPTIONS=detect_leaks=1 to catch
+# heap blocks still reachable-but-unfreed at exit. This is an INDEPENDENT check from the harness's
+# own g_live counter: g_live only tracks allocations made through parson's hook functions, whereas
+# LSan sees every allocation (harness included). AFL persistent mode cannot leak-check per input,
+# so this uses the replay main() (one process, frees per file, LSan reports at exit).
+clang -g -O1 -fsanitize=address \
+  harness/fuzz_parse.c parson/parson.c -o build/fuzz_lsan
