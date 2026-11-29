@@ -30,9 +30,37 @@ docker/run.sh afl-fuzz -V 3600 -x tools/json.dict -i seeds -o runs/diff1 -- ./bu
 docker/run.sh ./build/diff_repro seeds/*.json        # replay + accept/reject summary
 ```
 
-## Observed so far
+## Campaign result (arm64, 3 runs x 1 h)
 
-No semantic disagreement found on the seeds. One **accept/reject** difference, understood:
+A real AFL++ campaign was run on the differential target (not just the seeds / CI smoke):
+3 independent runs seeded from `seeds/`, with `tools/json.dict`, pinned to vCPUs 0-2, 3600 s each
+(`runs/diff1..3`). Apple Silicon M4, native arm64 (complementary data point, as with the main
+campaign; see `MAC_CAMPAIGN.md`).
+
+| Run | Execs  | Execs/s | Queue | Semantic disagreements (crashes) | Hangs |
+|-----|--------|---------|-------|----------------------------------|-------|
+| 1   | 37.8 M | 10434   | 529   | 0                                | 0     |
+| 2   | 35.4 M | 9763    | 576   | 0                                | 0     |
+| 3   | 33.6 M | 9281    | 541   | 0                                | 0     |
+
+**Zero semantic disagreements** across ~107 M executions: on no input did both parsers accept and
+then disagree on the parsed value. That is the result the oracle is built to find, and it is clean.
+
+Replaying the accumulated corpus (seeds + all three queues, 1655 inputs) through `build/diff_repro`
+counts **135 accept/reject differences**, which split entirely into the two edges that are already
+understood and RFC-conformant:
+
+- **31** inputs: *parson accepts, cJSON rejects* — deeply nested arrays. parson's nesting limit is
+  2048; cJSON's default is ~1000, so documents between the two limits are accepted only by parson.
+  (Example: `seeds/deep_nesting_limit.json`.)
+- **104** inputs: *cJSON accepts, parson rejects* — dominated by duplicate-key objects (parson
+  rejects them, cJSON keeps every member; see below). (Example: `seeds/dotted_keys.json`, which
+  contains `"dup":1,"dup":2`.)
+
+Neither direction is a defect: both are documented, intentional parser choices at the edges of the
+grammar. The oracle correctly classified every one of them as accept/reject (not a crash).
+
+## The one understood accept/reject behaviour, in detail
 
 ### parson rejects duplicate-key objects; cJSON accepts them
 
@@ -51,4 +79,6 @@ replaying the seed corpus (from `seeds/dotted_keys.json`, which contains `"dup":
 
 Harness built and validated locally (`build/diff_repro`, macOS clang + ASan): agrees on
 normal JSON, classifies deep nesting and duplicate keys without false crashes. A real
-fuzzing run (AFL++) has not been done yet; CI runs a short diff smoke-fuzz on every push.
+AFL++ campaign has now been run (3 x 1 h, `runs/diff1..3`): **0 semantic disagreements**
+over ~107 M executions, and the 135 accept/reject differences are all the two understood,
+RFC-conformant edge cases above. CI continues to run a short diff smoke-fuzz on every push.
