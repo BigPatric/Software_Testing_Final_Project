@@ -7,3 +7,4 @@ corpus/
 .vscode/
 default.profraw
 ignore
+cJSON/
